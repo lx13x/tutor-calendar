@@ -1,11 +1,23 @@
 import { useState, useEffect, useMemo } from 'react';
 import { Calendar, momentLocalizer } from 'react-big-calendar';
 import moment from 'moment';
+import 'moment/locale/ru';
 import 'react-big-calendar/lib/css/react-big-calendar.css';
 import { supabase } from './supabaseClient';
 import './index.css';
 
+moment.locale('ru');
 const localizer = momentLocalizer(moment);
+
+// Склонение слов
+function pluralize(n, forms) {
+  const mod10 = n % 10;
+  const mod100 = n % 100;
+  if (mod100 >= 11 && mod100 <= 19) return forms[2];
+  if (mod10 === 1) return forms[0];
+  if (mod10 >= 2 && mod10 <= 4) return forms[1];
+  return forms[2];
+}
 
 function App() {
   const [lessons, setLessons] = useState([]);
@@ -14,6 +26,8 @@ function App() {
   const [editingLesson, setEditingLesson] = useState(null);
   const [showMoveModal, setShowMoveModal] = useState(false);
   const [moveTargetDate, setMoveTargetDate] = useState(null);
+  const [moveTargetTime, setMoveTargetTime] = useState('18:00');
+  const [moveMode, setMoveMode] = useState('single'); // 'single' | 'series'
   const [showCalculator, setShowCalculator] = useState(false);
   const [calcPeriod, setCalcPeriod] = useState({ start: '', end: '' });
   const [calcResult, setCalcResult] = useState(null);
@@ -28,6 +42,8 @@ function App() {
     board_link: '',
     price: 0,
     is_paid: false,
+    repeat_weekly: false,
+    repeat_count: 4,
   });
 
   useEffect(() => {
@@ -72,6 +88,8 @@ function App() {
       board_link: event.board_link || '',
       price: event.price,
       is_paid: event.is_paid,
+      repeat_weekly: false,
+      repeat_count: 4,
     });
     setShowForm(true);
   }
@@ -98,10 +116,30 @@ function App() {
         return;
       }
     } else {
-      const lessonDate = moment(selectedDate).format('YYYY-MM-DD');
-      const { error } = await supabase.from('lessons').insert([
-        { ...formData, lesson_date: lessonDate },
-      ]);
+      const baseDate = moment(selectedDate);
+      const seriesId = formData.repeat_weekly
+        ? `series_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+        : null;
+
+      const count = formData.repeat_weekly ? Math.max(1, Number(formData.repeat_count)) : 1;
+      const records = [];
+
+      for (let i = 0; i < count; i++) {
+        records.push({
+          student_name: formData.student_name,
+          lesson_date: baseDate.clone().add(i, 'weeks').format('YYYY-MM-DD'),
+          start_time: formData.start_time,
+          note: formData.note,
+          platform_link: formData.platform_link,
+          board_link: formData.board_link,
+          price: formData.price,
+          is_paid: formData.is_paid,
+          status: 'scheduled',
+          series_id: seriesId,
+        });
+      }
+
+      const { error } = await supabase.from('lessons').insert(records);
 
       if (error) {
         alert('Ошибка: ' + error.message);
@@ -114,6 +152,7 @@ function App() {
     setFormData({
       student_name: '', start_time: '18:00', note: '',
       platform_link: '', board_link: '', price: 0, is_paid: false,
+      repeat_weekly: false, repeat_count: 4,
     });
     loadLessons();
   }
@@ -137,42 +176,84 @@ function App() {
     loadLessons();
   }
 
-  function handleMove() {
+  async function handleMove() {
     if (!editingLesson || !moveTargetDate) {
       alert('Выберите новую дату');
       return;
     }
 
-    const newLesson = {
-      student_name: editingLesson.student_name,
-      lesson_date: moment(moveTargetDate).format('YYYY-MM-DD'),
-      start_time: editingLesson.start_time,
-      note: editingLesson.note,
-      platform_link: editingLesson.platform_link,
-      board_link: editingLesson.board_link,
-      price: editingLesson.price,
-      is_paid: editingLesson.is_paid,
-      status: 'scheduled',
-    };
+    const newDate = moment(moveTargetDate);
+    const oldDate = moment(editingLesson.lesson_date);
+    const [newH, newM] = moveTargetTime.split(':').map(Number);
+    const [oldH, oldM] = editingLesson.start_time.split(':').map(Number);
 
-    supabase.from('lessons').insert([newLesson]).then(({ error }) => {
-      if (error) {
-        alert('Ошибка переноса: ' + error.message);
+    const deltaDays = newDate.diff(oldDate, 'days');
+    const deltaMinutes = (newH * 60 + newM) - (oldH * 60 + oldM);
+
+    if (moveMode === 'single') {
+      // Перенос только этого занятия — оно выпадает из серии
+      const newLesson = {
+        student_name: editingLesson.student_name,
+        lesson_date: newDate.format('YYYY-MM-DD'),
+        start_time: moveTargetTime,
+        note: editingLesson.note,
+        platform_link: editingLesson.platform_link,
+        board_link: editingLesson.board_link,
+        price: editingLesson.price,
+        is_paid: editingLesson.is_paid,
+        status: 'scheduled',
+        series_id: null, // выпадает из серии
+      };
+
+      const { error: insertError } = await supabase.from('lessons').insert([newLesson]);
+      if (insertError) { alert('Ошибка: ' + insertError.message); return; }
+
+      await supabase.from('lessons').update({ status: 'moved' }).eq('id', editingLesson.id);
+    } else {
+      // Перенос всех последующих занятий серии
+      if (!editingLesson.series_id) {
+        alert('Это занятие не входит в серию. Используйте «Только это занятие».');
         return;
       }
 
-      supabase
+      // Находим все занятия серии с датой >= текущей
+      const { data: seriesLessons, error: fetchError } = await supabase
         .from('lessons')
-        .update({ status: 'moved' })
-        .eq('id', editingLesson.id)
-        .then(() => {
-          setShowMoveModal(false);
-          setShowForm(false);
-          setEditingLesson(null);
-          setMoveTargetDate(null);
-          loadLessons();
-        });
-    });
+        .select('*')
+        .eq('series_id', editingLesson.series_id)
+        .eq('status', 'scheduled')
+        .gte('lesson_date', editingLesson.lesson_date);
+
+      if (fetchError) { alert('Ошибка: ' + fetchError.message); return; }
+
+      const updates = seriesLessons.map((l) => {
+        const newLDate = moment(l.lesson_date).add(deltaDays, 'days');
+        const [lh, lm] = l.start_time.split(':').map(Number);
+        const totalMin = lh * 60 + lm + deltaMinutes;
+        const nh = Math.floor(totalMin / 60) % 24;
+        const nm = totalMin % 60;
+        const newTime = `${String(nh).padStart(2, '0')}:${String(nm).padStart(2, '0')}`;
+
+        return {
+          id: l.id,
+          lesson_date: newLDate.format('YYYY-MM-DD'),
+          start_time: newTime,
+        };
+      });
+
+      for (const u of updates) {
+        const { id, ...rest } = u;
+        await supabase.from('lessons').update(rest).eq('id', id);
+      }
+    }
+
+    setShowMoveModal(false);
+    setShowForm(false);
+    setEditingLesson(null);
+    setMoveTargetDate(null);
+    setMoveTargetTime('18:00');
+    setMoveMode('single');
+    loadLessons();
   }
 
   function handleCalculate() {
@@ -193,9 +274,23 @@ function App() {
     setCalcResult({ count: paidLessons.length, total });
   }
 
+  // Счётчик занятий на текущий отображаемый месяц
+  const monthLessonsCount = useMemo(() => {
+    const month = moment(currentDate).month();
+    const year = moment(currentDate).year();
+    return lessons.filter((l) => {
+      const d = moment(l.start);
+      return d.month() === month && d.year() === year;
+    }).length;
+  }, [lessons, currentDate]);
+
+  const monthLabel = useMemo(() => {
+    return moment(currentDate).format('MMMM YYYY');
+  }, [currentDate]);
+
   const eventStyleGetter = (event) => ({
     style: {
-      backgroundColor: event.is_paid ? '#10b981' : '#6366f1',
+      backgroundColor: event.series_id ? '#8b5cf6' : (event.is_paid ? '#10b981' : '#6366f1'),
       borderRadius: '8px',
       color: 'white',
       fontSize: '12px',
@@ -214,6 +309,8 @@ function App() {
       .sort((a, b) => a.start_time.localeCompare(b.start_time));
   }, [selectedDate, lessons]);
 
+  const lessonWord = pluralize(monthLessonsCount, ['занятие', 'занятия', 'занятий']);
+
   return (
     <div className="min-h-screen bg-gradient-to-br from-slate-50 to-indigo-50 p-4 md:p-6">
       <div className="max-w-6xl mx-auto">
@@ -221,18 +318,18 @@ function App() {
         <header className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 mb-6">
           <div>
             <h1 className="text-2xl md:text-3xl font-bold text-slate-800 flex items-center gap-2">
-              <span className="text-3xl"></span>
-              Календарь
+              <span className="text-3xl">📅</span>
+              Календарь репетитора
             </h1>
             <p className="text-slate-500 text-sm mt-1">
-              {lessons.length} {lessons.length === 1 ? 'занятие' : 'занятий'} запланировано
+              {monthLessonsCount} {lessonWord} в {monthLabel}
             </p>
           </div>
           <button
             onClick={() => setShowCalculator(true)}
             className="bg-emerald-600 text-white px-5 py-2.5 rounded-lg hover:bg-emerald-700 transition-colors shadow-sm flex items-center gap-2 font-medium"
           >
-            <span></span>Калькулятор оплат
+            <span></span> Калькулятор оплат
           </button>
         </header>
 
@@ -263,6 +360,17 @@ function App() {
               day: 'День',
             }}
           />
+          <div className="flex flex-wrap gap-4 mt-4 text-xs text-slate-600">
+            <div className="flex items-center gap-2">
+              <span className="w-3 h-3 rounded bg-indigo-500"></span> Обычное занятие
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="w-3 h-3 rounded bg-emerald-500"></span> Оплачено
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="w-3 h-3 rounded bg-violet-500"></span> Серия (повтор)
+            </div>
+          </div>
         </div>
 
         {/* Панель выбранного дня */}
@@ -273,7 +381,7 @@ function App() {
                 {moment(selectedDate).format('D MMMM YYYY, dddd')}
               </h2>
               <span className="text-sm text-slate-500">
-                {dayEvents.length} {dayEvents.length === 1 ? 'занятие' : 'занятий'}
+                {dayEvents.length} {pluralize(dayEvents.length, ['занятие', 'занятия', 'занятий'])}
               </span>
             </div>
 
@@ -295,7 +403,14 @@ function App() {
                         {e.start_time.slice(0, 5)}
                       </div>
                       <div>
-                        <div className="font-medium text-slate-800">{e.student_name}</div>
+                        <div className="font-medium text-slate-800 flex items-center gap-2">
+                          {e.student_name}
+                          {e.series_id && (
+                            <span className="text-xs bg-violet-100 text-violet-700 px-2 py-0.5 rounded">
+                              серия
+                            </span>
+                          )}
+                        </div>
                         {e.note && (
                           <div className="text-xs text-slate-500 mt-0.5 truncate max-w-[200px]">
                             {e.note}
@@ -369,6 +484,36 @@ function App() {
                   />
                 </div>
 
+                {!editingLesson && (
+                  <div className="bg-violet-50 border border-violet-200 rounded-lg p-3 space-y-2">
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={formData.repeat_weekly}
+                        onChange={(e) => setFormData({ ...formData, repeat_weekly: e.target.checked })}
+                        className="w-4 h-4 text-violet-600 rounded"
+                      />
+                      <span className="font-medium text-slate-700">🔁 Повторять каждую неделю</span>
+                    </label>
+                    {formData.repeat_weekly && (
+                      <div>
+                        <label className="block text-sm text-slate-600 mb-1">Количество занятий (включая первое)</label>
+                        <input
+                          type="number"
+                          min="2"
+                          max="52"
+                          value={formData.repeat_count}
+                          onChange={(e) => setFormData({ ...formData, repeat_count: Number(e.target.value) })}
+                          className="w-full border border-slate-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-violet-500 outline-none"
+                        />
+                        <p className="text-xs text-slate-500 mt-1">
+                          ≈ {formData.repeat_count} недель вперёд
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <div>
                   <label className="block text-sm font-medium text-slate-700 mb-1">Заметка</label>
                   <textarea
@@ -435,7 +580,12 @@ function App() {
                 {editingLesson && (
                   <button
                     type="button"
-                    onClick={() => setShowMoveModal(true)}
+                    onClick={() => {
+                      setMoveTargetDate(new Date(editingLesson.lesson_date));
+                      setMoveTargetTime(editingLesson.start_time);
+                      setMoveMode('single');
+                      setShowMoveModal(true);
+                    }}
                     className="flex-1 min-w-[120px] bg-amber-500 text-white py-2.5 rounded-lg hover:bg-amber-600 transition-colors font-medium shadow-sm"
                   >
                     Перенести
@@ -477,20 +627,57 @@ function App() {
               </div>
 
               <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 mb-4 text-sm text-amber-800">
-                <strong>{editingLesson?.student_name}</strong> в {editingLesson?.start_time?.slice(0, 5)}
+                <strong>{editingLesson?.student_name}</strong>
                 <br />
-                будет перенесён на новую дату
+                Было: {moment(editingLesson?.lesson_date).format('DD.MM.YYYY')} в {editingLesson?.start_time?.slice(0, 5)}
               </div>
 
-              <div className="mb-4">
-                <label className="block text-sm font-medium text-slate-700 mb-1">Новая дата</label>
-                <input
-                  type="date"
-                  value={moveTargetDate ? moment(moveTargetDate).format('YYYY-MM-DD') : ''}
-                  onChange={(e) => setMoveTargetDate(new Date(e.target.value))}
-                  className="w-full border border-slate-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-amber-500 focus:border-transparent outline-none"
-                />
+              <div className="space-y-3 mb-4">
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 mb-1">Новая дата</label>
+                  <input
+                    type="date"
+                    value={moveTargetDate ? moment(moveTargetDate).format('YYYY-MM-DD') : ''}
+                    onChange={(e) => setMoveTargetDate(new Date(e.target.value))}
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-amber-500 outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 mb-1">Новое время</label>
+                  <input
+                    type="time"
+                    value={moveTargetTime}
+                    onChange={(e) => setMoveTargetTime(e.target.value)}
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-amber-500 outline-none"
+                  />
+                </div>
               </div>
+
+              {editingLesson?.series_id && (
+                <div className="bg-violet-50 border border-violet-200 rounded-lg p-3 mb-4">
+                  <p className="text-sm font-medium text-slate-700 mb-2">Это занятие входит в серию. Что перенести?</p>
+                  <label className="flex items-center gap-2 mb-2 cursor-pointer">
+                    <input
+                      type="radio"
+                      name="moveMode"
+                      checked={moveMode === 'single'}
+                      onChange={() => setMoveMode('single')}
+                      className="w-4 h-4 text-violet-600"
+                    />
+                    <span className="text-sm text-slate-700">Только это занятие</span>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="radio"
+                      name="moveMode"
+                      checked={moveMode === 'series'}
+                      onChange={() => setMoveMode('series')}
+                      className="w-4 h-4 text-violet-600"
+                    />
+                    <span className="text-sm text-slate-700">Все последующие занятия серии</span>
+                  </label>
+                </div>
+              )}
 
               <div className="flex gap-2">
                 <button
@@ -516,7 +703,7 @@ function App() {
             <div className="bg-white rounded-2xl p-6 w-full max-w-md shadow-2xl">
               <div className="flex justify-between items-center mb-4">
                 <h3 className="text-xl font-semibold text-slate-800 flex items-center gap-2">
-                  <span></span> Калькулятор оплат
+                  <span>💰</span> Калькулятор оплат
                 </h3>
                 <button
                   onClick={() => { setShowCalculator(false); setCalcResult(null); }}
@@ -533,7 +720,7 @@ function App() {
                     type="date"
                     value={calcPeriod.start}
                     onChange={(e) => setCalcPeriod({ ...calcPeriod, start: e.target.value })}
-                    className="w-full border border-slate-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-emerald-500 focus:border-transparent outline-none"
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-emerald-500 outline-none"
                   />
                 </div>
                 <div>
@@ -542,7 +729,7 @@ function App() {
                     type="date"
                     value={calcPeriod.end}
                     onChange={(e) => setCalcPeriod({ ...calcPeriod, end: e.target.value })}
-                    className="w-full border border-slate-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-emerald-500 focus:border-transparent outline-none"
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-emerald-500 outline-none"
                   />
                 </div>
               </div>
