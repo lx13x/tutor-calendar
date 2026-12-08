@@ -191,7 +191,6 @@ function App() {
     const deltaMinutes = (newH * 60 + newM) - (oldH * 60 + oldM);
 
     if (moveMode === 'single') {
-      // Перенос только этого занятия — оно выпадает из серии
       const newLesson = {
         student_name: editingLesson.student_name,
         lesson_date: newDate.format('YYYY-MM-DD'),
@@ -202,7 +201,7 @@ function App() {
         price: editingLesson.price,
         is_paid: editingLesson.is_paid,
         status: 'scheduled',
-        series_id: null, // выпадает из серии
+        series_id: null,
       };
 
       const { error: insertError } = await supabase.from('lessons').insert([newLesson]);
@@ -210,13 +209,11 @@ function App() {
 
       await supabase.from('lessons').update({ status: 'moved' }).eq('id', editingLesson.id);
     } else {
-      // Перенос всех последующих занятий серии
       if (!editingLesson.series_id) {
         alert('Это занятие не входит в серию. Используйте «Только это занятие».');
         return;
       }
 
-      // Находим все занятия серии с датой >= текущей
       const { data: seriesLessons, error: fetchError } = await supabase
         .from('lessons')
         .select('*')
@@ -226,7 +223,7 @@ function App() {
 
       if (fetchError) { alert('Ошибка: ' + fetchError.message); return; }
 
-      const updates = seriesLessons.map((l) => {
+      for (const l of seriesLessons) {
         const newLDate = moment(l.lesson_date).add(deltaDays, 'days');
         const [lh, lm] = l.start_time.split(':').map(Number);
         const totalMin = lh * 60 + lm + deltaMinutes;
@@ -234,16 +231,13 @@ function App() {
         const nm = totalMin % 60;
         const newTime = `${String(nh).padStart(2, '0')}:${String(nm).padStart(2, '0')}`;
 
-        return {
-          id: l.id,
-          lesson_date: newLDate.format('YYYY-MM-DD'),
-          start_time: newTime,
-        };
-      });
-
-      for (const u of updates) {
-        const { id, ...rest } = u;
-        await supabase.from('lessons').update(rest).eq('id', id);
+        await supabase
+          .from('lessons')
+          .update({
+            lesson_date: newLDate.format('YYYY-MM-DD'),
+            start_time: newTime,
+          })
+          .eq('id', l.id);
       }
     }
 
@@ -288,17 +282,28 @@ function App() {
     return moment(currentDate).format('MMMM YYYY');
   }, [currentDate]);
 
-  const eventStyleGetter = (event) => ({
-    style: {
-      backgroundColor: event.series_id ? '#8b5cf6' : (event.is_paid ? '#10b981' : '#6366f1'),
-      borderRadius: '8px',
-      color: 'white',
-      fontSize: '12px',
-      padding: '2px 8px',
-      fontWeight: 500,
-      boxShadow: '0 1px 2px rgba(0,0,0,0.1)',
-    },
-  });
+  const eventStyleGetter = (event) => {
+    let backgroundColor = '#6366f1'; // обычный синий
+
+    if (event.is_paid) {
+      backgroundColor = '#10b981'; // зелёный для оплаченных
+    } else if (event.series_id) {
+      backgroundColor = '#8b5cf6'; // фиолетовый для неоплаченных серий
+    }
+
+    return {
+      style: {
+        backgroundColor,
+        borderRadius: '8px',
+        color: 'white',
+        fontSize: '12px',
+        padding: '2px 8px',
+        fontWeight: 500,
+        boxShadow: '0 1px 2px rgba(0,0,0,0.1)',
+        border: event.series_id ? '2px solid #c4b5fd' : 'none',
+      },
+    };
+  };
 
   const dayEvents = useMemo(() => {
     if (!selectedDate) return [];
@@ -329,7 +334,7 @@ function App() {
             onClick={() => setShowCalculator(true)}
             className="bg-emerald-600 text-white px-5 py-2.5 rounded-lg hover:bg-emerald-700 transition-colors shadow-sm flex items-center gap-2 font-medium"
           >
-            <span></span> Калькулятор оплат
+            <span>💰</span> Калькулятор оплат
           </button>
         </header>
 
@@ -368,7 +373,7 @@ function App() {
               <span className="w-3 h-3 rounded bg-emerald-500"></span> Оплачено
             </div>
             <div className="flex items-center gap-2">
-              <span className="w-3 h-3 rounded bg-violet-500"></span> Серия (повтор)
+              <span className="w-3 h-3 rounded bg-violet-500 border-2 border-violet-300"></span> Серия (рамка = серия)
             </div>
           </div>
         </div>
