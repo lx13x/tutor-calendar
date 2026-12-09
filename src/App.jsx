@@ -27,7 +27,9 @@ function App() {
   const [showMoveModal, setShowMoveModal] = useState(false);
   const [moveTargetDate, setMoveTargetDate] = useState(null);
   const [moveTargetTime, setMoveTargetTime] = useState('18:00');
-  const [moveMode, setMoveMode] = useState('single'); // 'single' | 'series'
+  const [moveMode, setMoveMode] = useState('single');
+  const [showDeleteModal, setShowDeleteModal] = useState(false);
+  const [deleteMode, setDeleteMode] = useState('single');
   const [showCalculator, setShowCalculator] = useState(false);
   const [calcPeriod, setCalcPeriod] = useState({ start: '', end: '' });
   const [calcResult, setCalcResult] = useState(null);
@@ -157,22 +159,64 @@ function App() {
     loadLessons();
   }
 
-  async function handleDelete() {
+  function handleDeleteClick() {
     if (!editingLesson) return;
-    if (!confirm('Удалить занятие? Это действие нельзя отменить.')) return;
+    
+    if (editingLesson.series_id) {
+      // Если занятие из серии — показываем модалку выбора
+      setDeleteMode('single');
+      setShowDeleteModal(true);
+    } else {
+      // Обычное занятие — удаляем сразу с подтверждением
+      if (confirm('Удалить занятие? Это действие нельзя отменить.')) {
+        executeDelete('single');
+      }
+    }
+  }
 
-    const { error } = await supabase
-      .from('lessons')
-      .delete()
-      .eq('id', editingLesson.id);
+  async function executeDelete(mode) {
+    if (!editingLesson) return;
 
-    if (error) {
-      alert('Ошибка удаления: ' + error.message);
-      return;
+    if (mode === 'single') {
+      // Удалить только это занятие
+      const { error } = await supabase
+        .from('lessons')
+        .delete()
+        .eq('id', editingLesson.id);
+
+      if (error) {
+        alert('Ошибка удаления: ' + error.message);
+        return;
+      }
+    } else if (mode === 'series') {
+      // Удалить всю серию
+      const { error } = await supabase
+        .from('lessons')
+        .delete()
+        .eq('series_id', editingLesson.series_id);
+
+      if (error) {
+        alert('Ошибка удаления серии: ' + error.message);
+        return;
+      }
+    } else if (mode === 'future') {
+      // Удалить все последующие занятия серии
+      const { error } = await supabase
+        .from('lessons')
+        .delete()
+        .eq('series_id', editingLesson.series_id)
+        .gte('lesson_date', editingLesson.lesson_date);
+
+      if (error) {
+        alert('Ошибка удаления: ' + error.message);
+        return;
+      }
     }
 
+    setShowDeleteModal(false);
     setShowForm(false);
     setEditingLesson(null);
+    setDeleteMode('single');
     loadLessons();
   }
 
@@ -268,7 +312,6 @@ function App() {
     setCalcResult({ count: paidLessons.length, total });
   }
 
-  // Счётчик занятий на текущий отображаемый месяц
   const monthLessonsCount = useMemo(() => {
     const month = moment(currentDate).month();
     const year = moment(currentDate).year();
@@ -283,12 +326,12 @@ function App() {
   }, [currentDate]);
 
   const eventStyleGetter = (event) => {
-    let backgroundColor = '#6366f1'; // обычный синий
+    let backgroundColor = '#6366f1';
 
     if (event.is_paid) {
-      backgroundColor = '#10b981'; // зелёный для оплаченных
+      backgroundColor = '#10b981';
     } else if (event.series_id) {
-      backgroundColor = '#8b5cf6'; // фиолетовый для неоплаченных серий
+      backgroundColor = '#8b5cf6';
     }
 
     return {
@@ -599,7 +642,7 @@ function App() {
                 {editingLesson && (
                   <button
                     type="button"
-                    onClick={handleDelete}
+                    onClick={handleDeleteClick}
                     className="flex-1 min-w-[120px] bg-red-500 text-white py-2.5 rounded-lg hover:bg-red-600 transition-colors font-medium shadow-sm"
                   >
                     Удалить
@@ -614,6 +657,87 @@ function App() {
                 </button>
               </div>
             </form>
+          </div>
+        )}
+
+        {/* Модалка выбора режима удаления */}
+        {showDeleteModal && (
+          <div className="fixed inset-0 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 z-50">
+            <div className="bg-white rounded-2xl p-6 w-full max-w-sm shadow-2xl">
+              <div className="flex justify-between items-center mb-4">
+                <h3 className="text-xl font-semibold text-slate-800">Удалить занятие</h3>
+                <button
+                  onClick={() => { setShowDeleteModal(false); setDeleteMode('single'); }}
+                  className="text-slate-400 hover:text-slate-600 text-2xl leading-none"
+                >
+                  ×
+                </button>
+              </div>
+
+              <div className="bg-red-50 border border-red-200 rounded-lg p-3 mb-4 text-sm text-red-800">
+                <strong>{editingLesson?.student_name}</strong>
+                <br />
+                {moment(editingLesson?.lesson_date).format('DD.MM.YYYY')} в {editingLesson?.start_time?.slice(0, 5)}
+              </div>
+
+              <div className="bg-red-50 border border-red-200 rounded-lg p-3 mb-4">
+                <p className="text-sm font-medium text-slate-700 mb-3">Это занятие входит в серию. Что удалить?</p>
+                <label className="flex items-start gap-2 mb-3 cursor-pointer">
+                  <input
+                    type="radio"
+                    name="deleteMode"
+                    checked={deleteMode === 'single'}
+                    onChange={() => setDeleteMode('single')}
+                    className="w-4 h-4 text-red-600 mt-0.5"
+                  />
+                  <div>
+                    <span className="text-sm font-medium text-slate-700">Только это занятие</span>
+                    <p className="text-xs text-slate-500 mt-0.5">Остальные занятия серии останутся</p>
+                  </div>
+                </label>
+                <label className="flex items-start gap-2 mb-3 cursor-pointer">
+                  <input
+                    type="radio"
+                    name="deleteMode"
+                    checked={deleteMode === 'future'}
+                    onChange={() => setDeleteMode('future')}
+                    className="w-4 h-4 text-red-600 mt-0.5"
+                  />
+                  <div>
+                    <span className="text-sm font-medium text-slate-700">Это и все последующие</span>
+                    <p className="text-xs text-slate-500 mt-0.5">Удалить занятие и все будущие из серии</p>
+                  </div>
+                </label>
+                <label className="flex items-start gap-2 cursor-pointer">
+                  <input
+                    type="radio"
+                    name="deleteMode"
+                    checked={deleteMode === 'series'}
+                    onChange={() => setDeleteMode('series')}
+                    className="w-4 h-4 text-red-600 mt-0.5"
+                  />
+                  <div>
+                    <span className="text-sm font-medium text-slate-700">Всю серию полностью</span>
+                    <p className="text-xs text-slate-500 mt-0.5">Удалить все занятия этой серии</p>
+                  </div>
+                </label>
+              </div>
+
+              <div className="flex gap-2">
+                <button
+                  onClick={() => executeDelete(deleteMode)}
+                  className="flex-1 bg-red-500 text-white py-2.5 rounded-lg hover:bg-red-600 transition-colors font-medium shadow-sm"
+                >
+                  Удалить
+                </button>
+                <button
+                  onClick={() => { setShowDeleteModal(false); setDeleteMode('single'); }}
+                  className="flex-1 bg-slate-200 text-slate-700 py-2.5 rounded-lg hover:bg-slate-300 transition-colors font-medium"
+                >
+                  Отмена
+                </button>
+              </div>
+            </div>
           </div>
         )}
 
